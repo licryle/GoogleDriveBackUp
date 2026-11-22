@@ -45,14 +45,14 @@ kotlin {
     }
 
     sourceSets {
-        val commonMain by getting {
+        getByName("commonMain") {
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
                 implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.7.1-0.6.x-compat")
                 implementation("io.github.vinceglb:filekit-core:0.13.0")
             }
         }
-        val androidMain by getting {
+        getByName("androidMain") {
             dependencies {
                 implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
                 implementation("com.google.android.gms:play-services-auth:21.5.1")
