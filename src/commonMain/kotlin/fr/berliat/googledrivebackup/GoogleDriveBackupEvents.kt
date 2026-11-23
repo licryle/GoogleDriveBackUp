@@ -7,6 +7,12 @@ sealed class GoogleDriveState {
     data class NoGoogleAPI(val exception: Exception) : GoogleDriveState()
     object NoAccountSelected : GoogleDriveState()
     data class ScopeDenied(val exception: Exception) : GoogleDriveState()
+
+    /**
+     * A Google API / transport / configuration failure. The payload carries
+     * enough platform detail for the caller to log and classify it.
+     */
+    data class Error(val error: GoogleDriveError) : GoogleDriveState()
 }
 
 sealed class BackupEvent {

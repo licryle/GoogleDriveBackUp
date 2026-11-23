@@ -128,6 +128,7 @@ sealed class GoogleDriveState {
     data class NoGoogleAPI(val exception: Exception)
     object NoAccountSelected
     data class ScopeDenied(val exception: Exception)
+    data class Error(val error: GoogleDriveError)
 }
 
 sealed class BackupEvent {
@@ -147,3 +148,35 @@ sealed class RestoreEvent {
     data class Failed(val exception: Exception)
 }
 ```
+
+### Errors
+
+Failures originating in the Google Drive library are surfaced as typed
+`GoogleDriveError` values, in both `GoogleDriveState.Error` and
+`BackupEvent.Failed` / `RestoreEvent.Failed` (cast `exception as GoogleDriveError`).
+App-originated failures (file preparation, no files to upload, no backup file)
+stay plain `Exception` values.
+
+`GoogleDriveError` carries `kind`, `source`, the platform `code` / `domain`,
+the HTTP status / reason when available, and the original throwable. Use
+`kind` to decide what to do:
+
+| Kind | Meaning | Suggested handling |
+| --- | --- | --- |
+| `AUTH_REQUIRED` | Sign-in or Drive scope is missing/expired | Ask the user to sign in again |
+| `TRANSIENT` | Network, rate limit, quota or server failure | Retry later |
+| `UNAVAILABLE` | Play services missing/outdated or device misconfigured | Explain the device limitation |
+| `DEVELOPER` | App/API contract bug | Report to the developer |
+| `UNKNOWN` | Unexpected failure | Report to the developer |
+
+`GoogleDriveError.isReportable` is true for `DEVELOPER` and `UNKNOWN` only.
+Only report those to crash reporting; `AUTH_REQUIRED` and `TRANSIENT` are
+normal user situations.
+
+### Cancellation
+
+Cancellation is not an error. When the user dismisses the account picker or
+consent screen, the platform mappers return `null` and the library emits
+`GoogleDriveState.NoAccountSelected` instead of a failure. A cancelled
+transfer emits `BackupEvent.Cancelled` / `RestoreEvent.Cancelled`, never
+`Failed`.

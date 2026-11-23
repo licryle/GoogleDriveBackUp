@@ -68,17 +68,130 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
             ActivityResultContracts.StartIntentSenderForResult()
         ) { result ->
             val loginSuccessCallback = loginSuccessCallbackQueue.removeFirstOrNull()
-            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                Log.d(TAG, "User selected an account")
-                // Restarting the login, but now we have the right account
-                login(false, loginSuccessCallback)
-            } else {
-                Log.e(TAG, "Account selection canceled")
+            val data = result.data
+            val canceledActivityResult = result.resultCode == Activity.RESULT_CANCELED
 
-                backupScope.launch {
-                    _state.emit(GoogleDriveState.NoAccountSelected)
+            if (data == null) {
+                // Nothing to parse. A cancelled result means the user backed out;
+                // any other result with no data is a real API contract failure.
+                if (canceledActivityResult) {
+                    emitNoAccountSelected("no result intent")
+                } else {
+                    Log.e(TAG, "Authorization result missing although the result was not a cancellation")
+                    emitError(
+                        GoogleDriveError(
+                            kind = GoogleDriveError.Kind.UNKNOWN,
+                            message = "Google authorization returned no result.",
+                            source = GoogleDriveError.Source.ANDROID_GMS
+                        )
+                    )
+                }
+                return@registerForActivityResult
+            }
+
+            // User cancellation arrives here as ApiException(CANCELED). Every
+            // failure, including cancellation, is classified in one place:
+            // handleAuthFailure -> GoogleDriveError mapper.
+            val authorizationResult = try {
+                Identity.getAuthorizationClient(requireAppContext())
+                    .getAuthorizationResultFromIntent(data)
+            } catch (e: Exception) {
+                Log.d(TAG, "Authorization resolution failed: ${e.message}")
+                handleAuthFailure(e, GoogleDriveError.Source.ANDROID_GMS)
+                return@registerForActivityResult
+            }
+
+            when {
+                authorizationResult.hasResolution() -> {
+                    emitAuthRequired("Google authorization still requires user interaction.")
+                    return@registerForActivityResult
+                }
+
+                authorizationResult.accessToken.isNullOrBlank() -> {
+                    // A cancelled flow that produced no credentials is the user
+                    // backing out, not an authorization failure.
+                    if (canceledActivityResult) {
+                        emitNoAccountSelected("no credentials in cancelled result")
+                    } else {
+                        emitAuthRequired("Google authorization returned an empty access token.")
+                    }
+                    return@registerForActivityResult
+                }
+
+                authorizationResult.grantedScopes.none { it == DriveScopes.DRIVE_APPDATA } -> {
+                    emitScopeDenied(
+                        GoogleDriveError(
+                            kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+                            message = "The Google Drive app data scope was not granted.",
+                            source = GoogleDriveError.Source.ANDROID_GMS
+                        )
+                    )
+                    return@registerForActivityResult
                 }
             }
+
+            Log.d(TAG, "Authorization resolved")
+            backupScope.launch(Dispatchers.IO) {
+                try {
+                    generateCredentialsOnLogin(authorizationResult)
+                    _state.emit(GoogleDriveState.Ready)
+
+                    withContext(Dispatchers.Main) {
+                        loginSuccessCallback?.invoke()
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to generate Google credentials", e)
+                    emitError(e.toGoogleDriveErrorOrUnknown(GoogleDriveError.Source.ANDROID_GMS))
+                }
+            }
+        }
+    }
+
+    // --- Single place for terminal auth states -------------------------------
+    // Every path that ends a login attempt funnels through one of these, so
+    // "no account selected" cannot be emitted differently in different branches.
+
+    private fun emitNoAccountSelected(reason: String) {
+        Log.d(TAG, "No Google account selected: $reason")
+        backupScope.launch {
+            _state.emit(GoogleDriveState.NoAccountSelected)
+        }
+    }
+
+    private fun emitError(error: GoogleDriveError) {
+        backupScope.launch {
+            _state.emit(GoogleDriveState.Error(error))
+        }
+    }
+
+    private fun emitAuthRequired(message: String) = emitError(
+        GoogleDriveError(
+            kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+            message = message,
+            source = GoogleDriveError.Source.ANDROID_GMS
+        )
+    )
+
+    private fun emitScopeDenied(error: GoogleDriveError) {
+        backupScope.launch {
+            _state.emit(GoogleDriveState.ScopeDenied(error))
+        }
+    }
+
+    /**
+     * Single classifier for all authorization failures, including cancellation.
+     * The [GoogleDriveError] mapper owns the status-code knowledge (CANCELED,
+     * SIGN_IN_CANCELLED, ...); a `null` result means cancellation and is routed
+     * to [emitNoAccountSelected]. No caller duplicates that knowledge.
+     */
+    private fun handleAuthFailure(exception: Exception, source: GoogleDriveError.Source) {
+        val error = exception.toGoogleDriveError(source)
+        when {
+            error == null -> emitNoAccountSelected("cancelled: ${exception.message}")
+            error.kind == GoogleDriveError.Kind.UNAVAILABLE -> backupScope.launch {
+                _state.emit(GoogleDriveState.NoGoogleAPI(error))
+            }
+            else -> emitError(error)
         }
     }
 
@@ -145,6 +258,7 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
             }
             .addOnFailureListener { e ->
                 Log.e(TAG, "Sign out failed for account $account", e)
+                handleAuthFailure(e, GoogleDriveError.Source.ANDROID_GMS)
             }
     }
 
@@ -162,9 +276,7 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                                 IntentSenderRequest.Builder(pendingIntent!!.intentSender).build()
                             )
                         } else {
-                            backupScope.launch {
-                                _state.emit(GoogleDriveState.NoAccountSelected)
-                            }
+                            emitNoAccountSelected("no cached account")
                         }
                     } else {
                         backupScope.launch(Dispatchers.IO) {
@@ -180,9 +292,8 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                     }
                 }
                 .addOnFailureListener { e ->
-                backupScope.launch {
-                    _state.emit(GoogleDriveState.ScopeDenied(e))
-                }
+                    Log.e(TAG, "Google authorization failed", e)
+                    handleAuthFailure(e, GoogleDriveError.Source.ANDROID_GMS)
                 }
         }
     }
@@ -194,14 +305,18 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                 successCallback.invoke()
             } // Play services ready
             .addOnFailureListener { e ->
+                Log.e(TAG, "Google Play services are not available", e)
                 backupScope.launch {
-                    _state.emit(GoogleDriveState.NoGoogleAPI(e))
+                    _state.emit(
+                        GoogleDriveState.NoGoogleAPI(
+                            e.toGoogleDriveErrorOrUnknown(GoogleDriveError.Source.ANDROID_GMS)
+                        )
+                    )
                 }
             }
     }
 
     private fun generateCredentialsOnLogin(auth: AuthorizationResult) {
-        auth.toGoogleSignInAccount()?.account?.name
         _credentials = GoogleCredentials.create(
             AccessToken(
                 auth.accessToken,
@@ -209,10 +324,7 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
             )
         )
 
-        Log.i(TAG,
-            authorizationRequest.account.toString()+
-                    auth.accessToken+
-                    auth.grantedScopes.toString())
+        Log.i(TAG, "Authorization granted with scopes ${auth.grantedScopes}")
 
         driveService = Drive.Builder(
             NetHttpTransport(),
@@ -247,9 +359,21 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                 Log.d(TAG, "Backup started")
                 _events.emit(BackupEvent.Started)
 
-                val filesToUpload = prepareFiles?.invoke() ?: emptyList()
+                val filesToUpload = try {
+                    prepareFiles?.invoke() ?: emptyList()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Preparing backup files failed", e)
+                    // Caller-provided preparation failures are app errors, not Google API errors.
+                    _events.emit(BackupEvent.Failed(e))
+                    return@launch
+                }
+
                 if (filesToUpload.isEmpty()) {
-                    throw Exception("No files to upload")
+                    // Not an API/transport failure: nothing to report as a Google Drive bug.
+                    _events.emit(BackupEvent.Failed(Exception("No files to upload")))
+                    return@launch
                 }
 
                 var bytesTotal = 0L
@@ -340,7 +464,11 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                 _events.emit(BackupEvent.Cancelled)
             } catch (e: Exception) {
                 Log.d(TAG, "Backup failed ${e.message}")
-                _events.emit(BackupEvent.Failed(e))
+                _events.emit(
+                    BackupEvent.Failed(
+                        e.toGoogleDriveError(GoogleDriveError.Source.ANDROID_DRIVE) ?: e
+                    )
+                )
             } finally {
                 _state.emit(GoogleDriveState.Ready)
                 jobs.remove(coroutineContext[Job])
@@ -352,7 +480,11 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
 
     fun listBackedUpFiles(): List<File> {
         if (driveService == null)
-            throw Exception("No credentials - Login first")
+            throw GoogleDriveError(
+                kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+                message = "No Google Drive credentials. Login first.",
+                source = GoogleDriveError.Source.ANDROID_DRIVE
+            )
 
         val serverFiles = driveService!!.files().list()
             .setSpaces("appDataFolder")
@@ -365,7 +497,13 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
     actual suspend fun deletePreviousBackups(): Result<Unit>
             = withContext(Dispatchers.IO) {
         if (driveService == null)
-            return@withContext Result.failure(Exception("No credentials - Login first"))
+            return@withContext Result.failure(
+                GoogleDriveError(
+                    kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+                    message = "No Google Drive credentials. Login first.",
+                    source = GoogleDriveError.Source.ANDROID_DRIVE
+                )
+            )
 
         try {
             val files = listBackedUpFiles()
@@ -383,9 +521,13 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
 
             Log.d(TAG, "Delete previous backup success")
             return@withContext Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.d(TAG, "Delete previous backup Failure")
-            return@withContext Result.failure(e)
+            return@withContext Result.failure(
+                e.toGoogleDriveError(GoogleDriveError.Source.ANDROID_DRIVE) ?: e
+            )
         }
     }
     
@@ -513,7 +655,11 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                 _events.emit(RestoreEvent.Cancelled)
             } catch (e: Exception) {
                 Log.d(TAG, "Restore failed ${e.message}")
-                _events.emit(RestoreEvent.Failed(e))
+                _events.emit(
+                    RestoreEvent.Failed(
+                        e.toGoogleDriveError(GoogleDriveError.Source.ANDROID_DRIVE) ?: e
+                    )
+                )
             } finally {
                 _state.emit(GoogleDriveState.Ready)
                 jobs.remove(coroutineContext[Job])

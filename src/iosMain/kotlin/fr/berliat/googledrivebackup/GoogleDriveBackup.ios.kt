@@ -17,6 +17,8 @@ import kotlin.coroutines.resumeWithException
 actual class GoogleDriveBackup actual constructor(val appName: String) {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
+    private val driveScope = "https://www.googleapis.com/auth/drive.appdata"
+
     private val _state = MutableStateFlow<GoogleDriveState>(GoogleDriveState.LoggedOut)
     actual val state: StateFlow<GoogleDriveState> = _state
 
@@ -32,7 +34,6 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
         get() = GIDSignIn.sharedInstance.currentUser?.let { arrayOf(it) } ?: emptyArray()
 
     actual fun login(onlyFromCache: Boolean, successCallback: (() -> Unit)?) {
-        val driveScope = "https://www.googleapis.com/auth/drive.appdata"
         if (onlyFromCache) {
             GIDSignIn.sharedInstance.restorePreviousSignInWithCompletion { user, error ->
                 val scopes = user?.grantedScopes as? List<*>
@@ -68,16 +69,28 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
 
     private fun handleSignInResult(user: GIDGoogleUser?, error: NSError?, successCallback: (() -> Unit)?) {
         if (error != null) {
-            val code = error.code
-            if (code == -5L || code == -1L) {
-                _state.value = GoogleDriveState.NoAccountSelected
+            val driveError = error.toSignInDriveError()
+            _state.value = if (driveError == null) {
+                GoogleDriveState.NoAccountSelected
             } else {
-                _state.value = GoogleDriveState.ScopeDenied(Exception(error.localizedDescription))
+                GoogleDriveState.Error(driveError)
             }
             return
         }
 
         if (user != null) {
+            val scopes = user.grantedScopes as? List<*>
+            if (scopes?.contains(driveScope) != true) {
+                _state.value = GoogleDriveState.ScopeDenied(
+                    GoogleDriveError(
+                        kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+                        message = "The Google Drive app data scope was not granted.",
+                        source = GoogleDriveError.Source.IOS_SIGN_IN
+                    )
+                )
+                return
+            }
+
             _credentials = user
             driveService = GTLRDriveService().apply {
                 // Bridge authorization protocol between pods
@@ -117,9 +130,20 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
             try {
                 events.emit(BackupEvent.Started)
 
-                val filesToUpload = prepareFiles?.invoke() ?: emptyList()
+                val filesToUpload = try {
+                    prepareFiles?.invoke() ?: emptyList()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Caller-provided preparation failures are app errors, not Google API errors.
+                    events.emit(BackupEvent.Failed(e))
+                    return@launch
+                }
+
                 if (filesToUpload.isEmpty()) {
-                    throw Exception("No files to upload")
+                    // Not an API/transport failure: nothing to report as a Google Drive bug.
+                    events.emit(BackupEvent.Failed(Exception("No files to upload")))
+                    return@launch
                 }
 
                 var bytesTotal = 0L
@@ -150,7 +174,9 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                     suspendCancellableCoroutine { continuation: CancellableContinuation<GTLRDrive_File> ->
                         val ticket = driveService!!.executeQuery(query) { _: GTLRServiceTicket?, result: Any?, error: NSError? ->
                             if (error != null) {
-                                continuation.resumeWithException(Exception(error.localizedDescription))
+                                val driveError = error.toDriveError()
+                                if (driveError == null) continuation.cancel()
+                                else continuation.resumeWithException(driveError)
                             } else {
                                 continuation.resume(result as GTLRDrive_File)
                             }
@@ -174,7 +200,7 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
             } catch (e: CancellationException) {
                 events.emit(BackupEvent.Cancelled)
             } catch (e: Exception) {
-                events.emit(BackupEvent.Failed(e))
+                events.emit(BackupEvent.Failed(e.toDriveErrorOrUnknown()))
             } finally {
                 withContext(Dispatchers.Main) { _state.emit(GoogleDriveState.Ready) }
                 coroutineContext[Job]?.let { jobs.remove(it) }
@@ -186,7 +212,13 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
     }
 
     actual suspend fun deletePreviousBackups(): Result<Unit> = withContext(Dispatchers.Default) {
-        val service = driveService ?: return@withContext Result.failure(Exception("Not logged in"))
+        val service = driveService ?: return@withContext Result.failure(
+            GoogleDriveError(
+                kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+                message = "No Google Drive credentials. Login first.",
+                source = GoogleDriveError.Source.IOS_DRIVE
+            )
+        )
         
         try {
             val filesAvailable = listBackedUpFiles()
@@ -200,19 +232,30 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                 val query = (GTLRDriveQuery_FilesDelete.queryWithFileId(f.identifier!!) as Any) as GTLRQueryProtocolProtocol
                 suspendCancellableCoroutine { continuation: CancellableContinuation<Unit> ->
                     service.executeQuery(query) { _: GTLRServiceTicket?, _: Any?, error: NSError? ->
-                        if (error != null) continuation.resumeWithException(Exception(error.localizedDescription))
-                        else continuation.resume(Unit)
+                        if (error != null) {
+                            val driveError = error.toDriveError()
+                            if (driveError == null) continuation.cancel()
+                            else continuation.resumeWithException(driveError)
+                        } else {
+                            continuation.resume(Unit)
+                        }
                     }
                 }
             }
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(e.toDriveErrorOrUnknown())
         }
     }
 
     private suspend fun listBackedUpFiles(): List<GTLRDrive_File> {
-        val service = driveService ?: throw Exception("No credentials")
+        val service = driveService ?: throw GoogleDriveError(
+            kind = GoogleDriveError.Kind.AUTH_REQUIRED,
+            message = "No Google Drive credentials. Login first.",
+            source = GoogleDriveError.Source.IOS_DRIVE
+        )
         val queryObj = GTLRDriveQuery_FilesList.query() as Any
         val query = queryObj as GTLRDriveQuery_FilesList
         query.spaces = "appDataFolder"
@@ -221,7 +264,9 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
         return suspendCancellableCoroutine { continuation: CancellableContinuation<List<GTLRDrive_File>> ->
             service.executeQuery(query as GTLRQueryProtocolProtocol) { _: GTLRServiceTicket?, result: Any?, error: NSError? ->
                 if (error != null) {
-                    continuation.resumeWithException(Exception(error.localizedDescription))
+                    val driveError = error.toDriveError()
+                    if (driveError == null) continuation.cancel()
+                    else continuation.resumeWithException(driveError)
                 } else {
                     val fileList = result as? GTLRDrive_FileList
                     @Suppress("UNCHECKED_CAST")
@@ -289,13 +334,21 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
                     val data = suspendCancellableCoroutine { continuation: CancellableContinuation<NSData> ->
                         val ticket = driveService!!.executeQuery(query) { _: GTLRServiceTicket?, result: Any?, error: NSError? ->
                             if (error != null) {
-                                continuation.resumeWithException(Exception(error.localizedDescription))
+                                val driveError = error.toDriveError()
+                                if (driveError == null) continuation.cancel()
+                                else continuation.resumeWithException(driveError)
                             } else {
                                 val dataObject = result as? GTLRDataObject
                                 if (dataObject != null) {
                                     continuation.resume(dataObject.data)
                                 } else {
-                                    continuation.resumeWithException(Exception("No data received"))
+                                    continuation.resumeWithException(
+                                        GoogleDriveError(
+                                            kind = GoogleDriveError.Kind.UNKNOWN,
+                                            message = "Google Drive returned no data for the requested file.",
+                                            source = GoogleDriveError.Source.IOS_DRIVE
+                                        )
+                                    )
                                 }
                             }
                         } as? GTLRServiceTicket
@@ -317,7 +370,7 @@ actual class GoogleDriveBackup actual constructor(val appName: String) {
             } catch (e: CancellationException) {
                 events.emit(RestoreEvent.Cancelled)
             } catch (e: Exception) {
-                events.emit(RestoreEvent.Failed(e))
+                events.emit(RestoreEvent.Failed(e.toDriveErrorOrUnknown()))
             } finally {
                 withContext(Dispatchers.Main) { _state.emit(GoogleDriveState.Ready) }
                 coroutineContext[Job]?.let { jobs.remove(it) }
