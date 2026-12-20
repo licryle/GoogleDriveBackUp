@@ -16,6 +16,7 @@ import platform.Foundation.NSURLErrorTimedOut
 import platform.Foundation.NSURLErrorUserCancelledAuthentication
 
 import swiftPMImport.fr.berliat.googledrivebackup.googledrivebackup.GTLRErrorObject
+import swiftPMImport.fr.berliat.googledrivebackup.googledrivebackup.GTLRErrorObjectErrorItem
 
 /**
  * Maps a GoogleSignIn `NSError` to [GoogleDriveError].
@@ -86,7 +87,7 @@ internal fun NSError.toDriveError(): GoogleDriveError? {
     }
 
     val structured = GTLRErrorObject.underlyingObjectForError(this)
-    val apiError = structured?.errors?.firstOrNull()
+    val apiError = structured?.errors?.firstOrNull() as? GTLRErrorObjectErrorItem
     val httpStatus = when {
         domain == HTTP_STATUS_DOMAIN -> code.toInt()
         structured != null && domain == GTLR_ERROR_OBJECT_DOMAIN -> structured.code?.intValue
